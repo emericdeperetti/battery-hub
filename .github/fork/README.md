@@ -10,11 +10,13 @@ Everything the fork adds lives in `.github/fork/` and `.github/workflows/fork-re
 
 1. It finds upstream's newest stable tag, such as `v2.1.2`. It skips pre-releases such as `v3.0.0-beta.2`, which come from the Rust port.
 2. It stops if this fork already has the release `v2.1.2-tray`.
-3. It runs `check-upstream-support.js` on that tag. If upstream seems to show numbers in the tray itself, it builds nothing and tells you. Its signals are: a `trayStyle` setting, number pictures under `assets/tray*/`, "tray" near "percent", "number" or "digits" in `src/`, `#567` in the CHANGELOG, or #567 closed as completed.
-4. Otherwise `apply-feature.sh` commits `tray-number-style.patch` on top of the tag and draws the 1,212 digit pictures with `scripts/tray-numbers.js`. It runs `npm test` and builds the installer, with the auto-updater pointed at **this fork** (`use-fork-updates.js`). Then it publishes the release `v2.1.2-tray`.
+3. It runs `check-upstream-support.js` on that tag. If upstream seems to show numbers in the tray itself, it builds nothing and tells you. Its signals are: a `trayStyle` setting, number pictures under `assets/tray*/`, "tray" near "percent", "numeric" or "digits" in `src/`, `#567` in the CHANGELOG, or #567 closed as completed.
+4. Otherwise `apply-feature.sh` commits `tray-number-style.patch` on top of the tag and draws the 12,120 digit pictures (digits alone, and under each device type) with `scripts/tray-numbers.js`. It runs `npm test` and builds the installer, with the auto-updater pointed at **this fork** (`use-fork-updates.js`). Then it publishes the release `v2.1.2-tray`.
 5. It merges upstream `main` into the fork's `main`. This is best effort; if it fails, use **Sync fork** on GitHub.
 
 The build keeps upstream's version number, for example 2.1.2. A personal build updates itself to the next `-tray` release from this fork, never to the official one, so the feature doesn't disappear on update. To go back to the official app, install it from upstream's releases.
+
+A rebuild of the same upstream version (after the patch changed, run with **force**) keeps the same version number, so installed builds don't update to it by themselves. Install it once from the release's installer.
 
 When something needs you, the workflow opens an issue in this fork. If issues are turned off, the run fails instead, and GitHub emails you. That happens in two cases:
 

@@ -4,7 +4,7 @@
 #   .github/fork/apply-feature.sh <upstream-checkout>
 #
 # Commits the patch with `git am --3way` (so a small upstream drift still merges), then draws
-# the 1,212 digit pictures with scripts/tray-numbers.js and commits them too. The pictures
+# the 12,120 digit pictures with scripts/tray-numbers.js and commits them too. The pictures
 # are not in the patch: the script draws them byte for byte the same every time, and
 # test/tray-numbers.test.js checks that.
 #
