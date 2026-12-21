@@ -1,0 +1,279 @@
+name: Fork release (tray number style)
+
+# Keeps this fork's own Battery Hub build current with upstream, plus the "Tray icon style:
+# Number" feature (upstream issue #567). See .github/fork/README.md.
+#
+# Every day:
+#   1. Find upstream's newest stable tag (vX.Y.Z; betas such as v3.0.0-beta.2 are skipped).
+#   2. Stop if this fork already has the release vX.Y.Z-tray.
+#   3. Stop, and say so, if upstream now seems to ship numbers in the tray itself.
+#   4. Apply .github/fork/tray-number-style.patch to the tag, test, and build the installer
+#      with the auto-updater pointed at this fork, then publish release vX.Y.Z-tray.
+#   5. Sync this fork's main with upstream (best effort).
+# Anything that needs you (patch conflict, upstream support) opens an issue in this fork, or
+# fails the run when issues are turned off, so GitHub emails you.
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build, e.g. v2.1.2 (blank = newest stable)'
+        required: false
+      force:
+        description: 'Build even if the release exists or upstream seems to have the feature'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # create the release
+  issues: write     # report what needs a hand
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: battery-hub/battery-hub
+  SUFFIX: -tray
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      release: ${{ steps.tag.outputs.release }}
+      build: ${{ steps.decide.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FORCE: ${{ inputs.force || false }}
+    steps:
+      - name: Checkout the fork's tools
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          sparse-checkout: .github/fork
+
+      - name: Find the upstream tag
+        id: tag
+        env:
+          WANTED: ${{ inputs.tag }}
+        run: |
+          if [ -n "$WANTED" ]; then
+            tag="$WANTED"
+          else
+            tag=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" \
+              | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          [ -n "$tag" ] || { echo "::error::No stable upstream tag found"; exit 1; }
+          echo "Upstream tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$tag$SUFFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Already released?
+        id: exists
+        env:
+          RELEASE: ${{ steps.tag.outputs.release }}
+        run: |
+          if gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE already exists."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout upstream ${{ steps.tag.outputs.tag }}
+        if: steps.exists.outputs.exists == 'false' || env.FORCE == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.tag.outputs.tag }}
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Does upstream have numbers in the tray now?
+        id: support
+        if: steps.exists.outputs.exists == 'false' || env.FORCE == 'true'
+        run: node fork/.github/fork/check-upstream-support.js upstream --issue
+
+      - name: Does the patch still apply?
+        id: apply
+        if: steps.exists.outputs.exists == 'false' || env.FORCE == 'true'
+        run: |
+          set +e
+          bash fork/.github/fork/apply-feature.sh upstream > apply.log 2>&1
+          code=$?
+          cat apply.log
+          echo "ok=$([ $code = 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Decide
+        id: decide
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          EXISTS: ${{ steps.exists.outputs.exists }}
+          SUPPORTED: ${{ steps.support.outputs.supported }}
+          SIGNALS: ${{ steps.support.outputs.signals }}
+          APPLIES: ${{ steps.apply.outputs.ok }}
+        run: |
+          # Opens an issue once per title. Returns 1 when issues are off, so the run fails
+          # and GitHub emails you instead.
+          notify() {
+            local title="$1" body="$2"
+            printf '### %s\n\n%s\n' "$title" "$body" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != "true" ]; then
+              echo "::error title=$title::Issues are off in this fork, so this run fails to get your attention. Details are in the run summary."
+              return 1
+            fi
+            if [ -n "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+              echo "An open issue already reports: $title"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          }
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          if [ "$EXISTS" = "true" ] && [ "$FORCE" != "true" ]; then
+            echo "Nothing to do: $TAG$SUFFIX is already released."
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          if [ "$SUPPORTED" = "true" ] && [ "$FORCE" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            notify "Upstream $TAG may support numbers in the tray" "$(printf '%s\n' \
+              "The fork release workflow found signs that upstream $TAG shows battery levels as numbers in the tray itself, so it did not build $TAG$SUFFIX." \
+              "" "Signals: $SIGNALS" "" \
+              "- If upstream has the feature: install the official release and disable the *Fork release* workflow." \
+              "- If it's a false alarm: run the workflow by hand with **force** ticked." "" "Run: $run_url")"
+            exit $?
+          fi
+
+          if [ "$APPLIES" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            notify "Tray number patch conflicts with upstream $TAG" "$(printf '%s\n' \
+              "The tray number patch no longer applies to upstream $TAG, so $TAG$SUFFIX was not built." "" \
+              '```' "$(tail -40 apply.log)" '```' "" \
+              "Refresh the patch as described in .github/fork/README.md, then run the workflow again." "" "Run: $run_url")"
+            # A conflict always fails the run: there is no build until it is fixed.
+            exit 1
+          fi
+
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      RELEASE: ${{ needs.check.outputs.release }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the fork's tools
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          sparse-checkout: .github/fork
+
+      - name: Checkout upstream ${{ needs.check.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.tag }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Add the tray number style
+        run: bash fork/.github/fork/apply-feature.sh app
+
+      - name: Take updates from this fork
+        run: node fork/.github/fork/use-fork-updates.js app "$GITHUB_REPOSITORY"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run tests
+        working-directory: app
+        run: npm test
+
+      - name: Build the app and the installer
+        working-directory: app
+        run: |
+          npm run dist -- --publish never
+          npm run installer
+          ls -la dist
+
+      - name: Collect the release files
+        working-directory: app
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $files = @(
+            "dist/Battery-Hub-Update-$version.exe",
+            "dist/Battery-Hub-Update-$version.exe.blockmap",
+            "dist/Battery-Hub-Installer-$version.exe",
+            "dist/latest.yml")
+          foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Missing $f" } }
+          # latest.yml must name the update .exe, or the auto-updater finds nothing to download.
+          if (-not (Select-String -Path dist/latest.yml -SimpleMatch "Battery-Hub-Update-$version.exe" -Quiet)) {
+            throw 'dist/latest.yml does not point at the update .exe'
+          }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $files out/
+          Get-ChildItem out/*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Out-File -FilePath out/SHA256SUMS.txt -Encoding ascii
+          Get-Content out/SHA256SUMS.txt
+
+      - name: Publish ${{ needs.check.outputs.release }}
+        run: |
+          feature=$(git -C app rev-parse HEAD)
+          upstream_sha=$(git -C app rev-parse "$TAG^{commit}")
+          upstream_notes=$(gh release view "$TAG" --repo "$UPSTREAM" --json body --jq .body 2>/dev/null || true)
+          {
+            echo "Personal build of [Battery Hub $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) with **Settings › System tray › Tray icon style: Number** added."
+            echo
+            echo "- Upstream: \`$TAG\` (\`${upstream_sha:0:7}\`) + \`.github/fork/tray-number-style.patch\` from \`${GITHUB_SHA:0:7}\`."
+            echo "- Updates: this build updates itself from this fork's releases, not from upstream."
+            echo "- Not code-signed. \`SHA256SUMS.txt\` lists the installer checksums."
+            echo "- The *Source code* archives below are the fork's main, not this build's source."
+            if [ -n "$upstream_notes" ]; then
+              echo; echo "---"; echo; echo "## Upstream release notes"; echo; echo "$upstream_notes"
+            fi
+          } > notes.md
+          if gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$RELEASE" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+          gh release create "$RELEASE" app/out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Battery Hub ${TAG#v} + tray numbers" --notes-file notes.md --latest
+          echo "Built from $feature" >> "$GITHUB_STEP_SUMMARY"
+
+  sync-main:
+    # Keeps the fork's main next to upstream's. Best effort: GitHub refuses it for the
+    # workflow's token when upstream changed its own workflow files; then use "Sync fork"
+    # on the fork's page. Releases don't depend on it.
+    needs: check
+    if: always()
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Merge upstream main into the fork's main
+        run: |
+          if out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main 2>&1); then
+            echo "$out"
+          else
+            echo "::warning::Could not sync main with upstream: $out. Use 'Sync fork' on the fork's page."
+          fi

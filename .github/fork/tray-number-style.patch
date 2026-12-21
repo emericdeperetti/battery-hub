@@ -1,0 +1,597 @@
+From 70ac7381057510109158da5b641b479ca745e345 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 11:34:15 +0100
+Subject: [PATCH] Tray icon style: show the battery level as a number (#567)
+
+Settings > System tray > Tray icon style: Battery (default, unchanged) or Number.
+Number draws the level as digits that fill the tray icon: the taskbar's ink, amber
+at 45 % and below, red at 20 % and below, green while charging, with dark-ink
+versions for a light taskbar (#377). Per device, the exact level; as a single list,
+the lowest draining level (focusFor in mood.js), the face with nothing read.
+
+The pictures are pre-rendered like the other tray glyphs, so nothing is drawn at
+runtime. scripts/tray-numbers.js draws them on whole pixels (seven-segment digits,
+16 px with @1.5x and @2x twins that nativeImage picks by the display's scaling) and
+writes the PNGs itself, with no canvas, so the output is the same on every machine;
+make-icon.js runs it with the rest. Tests check every file exists and matches what
+the script draws now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/make-icon.js         |   5 +-
+ scripts/tray-numbers.js      | 164 +++++++++++++++++++++++++++++++++++
+ src/main/main.js             |   2 +
+ src/main/mood.js             |  10 ++-
+ src/main/store.js            |   1 +
+ src/main/tray.js             |  43 +++++++--
+ src/renderer/i18n-strings.js |  20 +++++
+ src/renderer/index.html      |  10 +++
+ src/renderer/mock.js         |   2 +-
+ test/tray-numbers.test.js    | 114 ++++++++++++++++++++++++
+ 10 files changed, 360 insertions(+), 11 deletions(-)
+ create mode 100644 scripts/tray-numbers.js
+ create mode 100644 test/tray-numbers.test.js
+
+diff --git a/scripts/make-icon.js b/scripts/make-icon.js
+index bd7d8b4..7391415 100644
+--- a/scripts/make-icon.js
++++ b/scripts/make-icon.js
+@@ -230,6 +230,9 @@ app.whenReady().then(async () => {
+     fs.writeFileSync(path.join(TRAY_DIR, `mood-${mood}@2x.png`), await raster(win, mark(32, mood), 32));
+   }
+ 
+-  console.log(`Wrote assets/icon.png, icon.ico, renderer icons, and ${variants.length} tray glyphs + mood faces`);
++  // The "Number" tray style's digits (issue #567): drawn on whole pixels, so no canvas is needed.
++  const numbers = require('./tray-numbers').writeTrayNumbers(ASSETS);
++
++  console.log(`Wrote assets/icon.png, icon.ico, renderer icons, ${variants.length} tray glyphs + mood faces, and ${numbers} tray numbers`);
+   app.quit();
+ });
+diff --git a/scripts/tray-numbers.js b/scripts/tray-numbers.js
+new file mode 100644
+index 0000000..2426e5a
+--- /dev/null
++++ b/scripts/tray-numbers.js
+@@ -0,0 +1,164 @@
++// Tray pictures for the "Number" tray style (issue #567): the battery level as large digits that
++// fill the whole tray slot, instead of a battery picture with a coloured bar.
++//
++// Like the other tray glyphs these are PRE-RENDERED PNG files: the running app only loads a file
++// (see src/main/tray.js on why nothing is drawn at runtime). Unlike them, they need no browser
++// canvas: every digit is a set of whole-pixel rectangles, so this script writes the PNGs itself and
++// the result is the same on every machine. scripts/make-icon.js runs it with the rest; it can also
++// be run alone: `node scripts/tray-numbers.js`.
++//
++// Each level 0..100 gets a 16 px picture and @1.5x (24 px) and @2x (32 px) twins, which Electron's
++// nativeImage picks by the display's scaling, so the digits land on whole pixels at 100 %, 150 % and
++// 200 %. Written to assets/tray/num (light ink, for a dark taskbar) and assets/tray-light/num (dark
++// ink, for a light taskbar, issue #377), each as `55.png` and, while charging, `55-charging.png`.
++const fs = require('fs');
++const path = require('path');
++const zlib = require('zlib');
++
++// Digit shapes, per picture size. W: a digit's width, T: the stroke, H: the digits' height (H - T is
++// even, so the middle bar sits on whole pixels), GAP: the space between digits. "100" doesn't fit in
++// three full-width digits, so its zeros are narrower (W100) with GAP100 between them.
++const METRICS = {
++  16: { W: 7, T: 2, H: 14, GAP: 1, W100: 6, GAP100: 1 },
++  24: { W: 10, T: 3, H: 21, GAP: 2, W100: 9, GAP100: 1 },
++  32: { W: 14, T: 4, H: 28, GAP: 2, W100: 12, GAP100: 2 },
++};
++// The file suffix for each size: the 16 px picture is the 1x one.
++const SCALES = [[16, ''], [24, '@1.5x'], [32, '@2x']];
++
++// Seven-segment digits: a top, b top right, c bottom right, d bottom, e bottom left, f top left,
++// g middle. A "1" is drawn as one narrow bar, so "11" or "15" doesn't look gappy.
++const SEGMENTS = {
++  0: 'abcdef', 1: 'bc', 2: 'abged', 3: 'abgcd', 4: 'fgbc',
++  5: 'afgcd', 6: 'afgedc', 7: 'abc', 8: 'abcdefg', 9: 'abcdfg',
++};
++
++// The rectangles [x, y, w, h] of one digit with its top-left corner at (x, y).
++function digitRects(digit, x, y, w, m) {
++  const { T, H } = m;
++  if (digit === 1) return [[x, y, T, H]];
++  const mid = y + (H - T) / 2;
++  const right = x + w - T;
++  const parts = {
++    a: [x, y, w, T],
++    b: [right, y, T, mid + T - y],
++    c: [right, mid, T, y + H - mid],
++    d: [x, y + H - T, w, T],
++    e: [x, mid, T, y + H - mid],
++    f: [x, y, T, mid + T - y],
++    g: [x, mid, w, T],
++  };
++  return [...SEGMENTS[digit]].map((s) => parts[s]);
++}
++
++// The rectangles of a whole level, centred in a size x size picture.
++function numberRects(value, size) {
++  const m = METRICS[size];
++  if (!m) throw new Error(`no digit metrics for ${size} px`);
++  const level = Math.max(0, Math.min(100, Math.round(value)));
++  const digits = String(level).split('').map(Number);
++  const wide = level === 100 ? m.W100 : m.W;
++  const gap = level === 100 ? m.GAP100 : m.GAP;
++  const widths = digits.map((d) => (d === 1 ? m.T : wide));
++  const total = widths.reduce((a, b) => a + b, 0) + gap * (digits.length - 1);
++  let x = Math.floor((size - total) / 2);
++  const y = Math.floor((size - m.H) / 2);
++  const rects = [];
++  digits.forEach((d, i) => {
++    rects.push(...digitRects(d, x, y, widths[i], m));
++    x += widths[i] + gap;
++  });
++  return rects;
++}
++
++// The digits' colour: the taskbar's own ink while the level is fine, amber and red as it gets low
++// (the same steps as the battery pictures' bar), green while charging. Each taskbar gets the shades
++// that stay readable on it.
++const COLORS = {
++  dark: { ink: '#ffffff', mid: '#ff9f0a', low: '#ff453a', charging: '#30d158' },
++  light: { ink: '#202020', mid: '#c93400', low: '#d70015', charging: '#248a3d' },
++};
++function numberColor(value, charging, taskbar = 'dark') {
++  const c = COLORS[taskbar];
++  if (charging) return c.charging;
++  if (value <= 20) return c.low;
++  if (value <= 45) return c.mid;
++  return c.ink;
++}
++
++// ---- a minimal PNG writer (8-bit RGBA, no filter) ----
++const CRC_TABLE = (() => {
++  const t = new Uint32Array(256);
++  for (let n = 0; n < 256; n++) {
++    let c = n;
++    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
++    t[n] = c >>> 0;
++  }
++  return t;
++})();
++function crc32(buf) {
++  let c = 0xffffffff;
++  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
++  return (c ^ 0xffffffff) >>> 0;
++}
++function chunk(type, data) {
++  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
++  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
++  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(body));
++  return Buffer.concat([len, body, crc]);
++}
++function encodePng(size, rgba) {
++  const ihdr = Buffer.alloc(13);
++  ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4);
++  ihdr[8] = 8; ihdr[9] = 6; // 8 bits, RGBA
++  const raw = Buffer.alloc((size * 4 + 1) * size);
++  for (let y = 0; y < size; y++) rgba.copy(raw, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
++  return Buffer.concat([
++    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
++    chunk('IHDR', ihdr),
++    chunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
++    chunk('IEND', Buffer.alloc(0)),
++  ]);
++}
++
++// One picture: the level's digits in one colour on a transparent square.
++function renderNumber(value, size, color) {
++  const rgba = Buffer.alloc(size * size * 4);
++  const [r, g, b] = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
++  for (const [x, y, w, h] of numberRects(value, size)) {
++    for (let yy = y; yy < y + h; yy++) {
++      for (let xx = x; xx < x + w; xx++) {
++        if (xx < 0 || yy < 0 || xx >= size || yy >= size) continue;
++        const o = (yy * size + xx) * 4;
++        rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255;
++      }
++    }
++  }
++  return encodePng(size, rgba);
++}
++
++// Every level, normal and charging, at every size, for both taskbars. Returns the files written.
++function writeTrayNumbers(assetsDir = path.join(__dirname, '..', 'assets')) {
++  let count = 0;
++  for (const [dirName, taskbar] of [['tray', 'dark'], ['tray-light', 'light']]) {
++    const dir = path.join(assetsDir, dirName, 'num');
++    fs.mkdirSync(dir, { recursive: true });
++    for (let level = 0; level <= 100; level++) {
++      for (const charging of [false, true]) {
++        const color = numberColor(level, charging, taskbar);
++        const base = `${level}${charging ? '-charging' : ''}`;
++        for (const [size, suffix] of SCALES) {
++          fs.writeFileSync(path.join(dir, `${base}${suffix}.png`), renderNumber(level, size, color));
++          count++;
++        }
++      }
++    }
++  }
++  return count;
++}
++
++module.exports = { METRICS, SCALES, numberRects, numberColor, renderNumber, writeTrayNumbers };
++
++if (require.main === module) {
++  console.log(`Wrote ${writeTrayNumbers()} tray number pictures`);
++}
+diff --git a/src/main/main.js b/src/main/main.js
+index 0994a18..9dd3ab6 100644
+--- a/src/main/main.js
++++ b/src/main/main.js
+@@ -303,6 +303,7 @@ app.whenReady().then(() => {
+   // Opening the app (tray double-click or menu) closes the tray panel, which the first click opened.
+   tray.setHandlers(() => { flyout.hide(); showWindow(); }, quitApp, (bounds) => flyout.toggle(bounds, tray.list()));
+   tray.setShowType(store.getSetting('trayShowType'));
++  tray.setStyle(store.getSetting('trayStyle'));
+   tray.setSortMode(store.getSetting('sortMode'));
+   tray.setMode(store.getSetting('trayMode'));
+   // The tray starts on the readings the last run saved, instead of the app's own icon until this run's
+@@ -494,6 +495,7 @@ ipcMain.handle('settings:set', async (evt, patch) => {
+   if ('trayEnabled' in patch && !patch.trayEnabled) tray.hideAll();
+   if ('trayEnabled' in patch && patch.trayEnabled) { tray.start(); restartPoller(); }
+   if ('trayShowType' in patch) tray.setShowType(patch.trayShowType);
++  if ('trayStyle' in patch) tray.setStyle(patch.trayStyle);
+   if ('sortMode' in patch) {
+     tray.setSortMode(patch.sortMode);
+     flyout.update(tray.list());
+diff --git a/src/main/mood.js b/src/main/mood.js
+index 78a2761..90a8493 100644
+--- a/src/main/mood.js
++++ b/src/main/mood.js
+@@ -11,4 +11,12 @@ function moodFor(devices) {
+   return live.some((d) => d.charging) ? 'charge' : 'full';
+ }
+ 
+-module.exports = { moodFor };
++// The device whose level the single tray icon shows in the 'number' style: the lowest battery that
++// is draining, else the lowest one charging; null with nothing read.
++function focusFor(devices) {
++  const live = devices.filter((d) => !d.offline && typeof d.capacity === 'number');
++  const lowest = (list) => list.reduce((a, d) => (a && a.capacity <= d.capacity ? a : d), null);
++  return lowest(live.filter((d) => !d.charging)) || lowest(live.filter((d) => d.charging));
++}
++
++module.exports = { moodFor, focusFor };
+diff --git a/src/main/store.js b/src/main/store.js
+index a3ecf02..97bff1d 100644
+--- a/src/main/store.js
++++ b/src/main/store.js
+@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
+   trayEnabled: true,        // show tray battery icons
+   trayMode: 'list',         // 'perDevice' | 'list'
+   trayShowType: true,       // per-device tray icons show the device type beside the battery
++  trayStyle: 'battery',     // 'battery' (a picture with a coloured bar) | 'number' (the level as digits)
+   closeToTray: true,        // hide to tray instead of quitting on close
+   launchAtLogin: false,
+   startMinimized: false,
+diff --git a/src/main/tray.js b/src/main/tray.js
+index e35ddd0..565c0b3 100644
+--- a/src/main/tray.js
++++ b/src/main/tray.js
+@@ -2,7 +2,7 @@ const { Tray, Menu, nativeImage } = require('electron');
+ const path = require('path');
+ const crypto = require('crypto');
+ const { execFile } = require('child_process');
+-const { moodFor } = require('./mood');
++const { moodFor, focusFor } = require('./mood');
+ const { tr } = require('./lang');
+ const { TRAY_KINDS, deviceIconName } = require('../renderer/icons');
+ const { urgencyCompare } = require('../renderer/estimate');
+@@ -10,6 +10,10 @@ const { urgencyCompare } = require('../renderer/estimate');
+ // System-tray battery indicators, in one of two modes:
+ //   'perDevice' — one tray icon per connected device (default)
+ //   'list'      — a single tray icon; the connected devices are listed in its tooltip + right-click menu
++// and in one of two styles:
++//   'battery'   — a battery picture with a coloured bar, or the Watcher's face in 'list' mode (default)
++//   'number'    — the level as digits that fill the icon (issue #567); in 'list' mode, the level of
++//                 the device that most needs attention (focusFor), and the face when nothing is read
+ //
+ // A device that isn't connected has no icon and no line, and the icons, lines and the flyout follow
+ // the cards' order: most urgent first, or the user's own (Settings sortMode 'manual').
+@@ -35,6 +39,7 @@ let lightTaskbar = false;
+ let handlers = { open: () => {}, quit: () => {}, flyout: () => {} };
+ let mode = 'perDevice';
+ let showType = true;           // per-device icons show the device's type beside the battery
++let style = 'battery';         // 'battery' or 'number' (the level as digits)
+ let sortMode = 'urgent';       // the cards' order: 'urgent' or 'manual'
+ let active = false;            // the tray is on (start()); while off nothing is shown
+ const devices = new Map();     // id -> info { name, capacity, charging, offline, order }  (source of truth)
+@@ -47,8 +52,19 @@ function setHandlers(open, quit, flyout) {
+   handlers = { open, quit, flyout };
+ }
+ 
++// The 'number' style's picture: assets/tray/num/55.png, or 55-charging.png in green, each with
++// @1.5x and @2x twins that nativeImage picks by the display's scaling (scripts/tray-numbers.js).
++// With no level to show (off, or charging before the first reading) the battery pictures stand in.
++function numberFile(fill, charging, offline) {
++  if (offline || fill == null) return 'tray-offline.png';
++  const level = Math.max(0, Math.min(100, Math.round(fill)));
++  return `num/${level}${charging ? '-charging' : ''}.png`;
++}
++
+ // kind: a device type with its own pictures (TRAY_KINDS), or null for the plain battery.
+-function imageFile(fill, charging, offline, kind) {
++// tStyle: 'number' shows the level as digits; the device type isn't drawn then (no room for both).
++function imageFile(fill, charging, offline, kind, tStyle = 'battery') {
++  if (tStyle === 'number') return numberFile(fill, charging, offline);
+   const prefix = kind ? `tray-${kind}-` : 'tray-';
+   if (offline || fill == null) return `${prefix}offline.png`;
+   if (charging) return `${prefix}charging.png`;
+@@ -64,7 +80,7 @@ function kindOf(info) {
+ }
+ 
+ function imageFor(fill, charging, offline, kind = null) {
+-  const name = imageFile(fill, charging, offline, kind);
++  const name = imageFile(fill, charging, offline, kind, style);
+   const file = lightTaskbar ? `light/${name}` : name; // the key: a change of taskbar repaints every icon
+   let img = imageCache.get(file);
+   if (!img) {
+@@ -330,21 +346,24 @@ function renderPerDevice() {
+ function renderList() {
+   const list = ordered().map(([, info]) => info).filter(isShown);
+ 
+-  // One icon for all devices: its face follows the battery that most needs attention.
++  // One icon for all devices: its face follows the battery that most needs attention, or in the
++  // 'number' style that battery's level, as digits.
++  const focus = style === 'number' ? focusFor(list) : null;
++  const picture = focus ? imageFor(focus.capacity, focus.charging, false) : null;
+   const mood = moodFor(list);
++  const file = picture ? picture.file : `mood-${mood}.png`;
+   const lines = list.map((d) => `${d.name}: ${statusText(d)}`);
+   const open = tr('Open Battery Hub');
+   const quit = tr('Quit Battery Hub');
+   // Every device update lands here; the shell's icon, tooltip and menu calls are skipped when
+   // nothing they show has changed.
+-  const key = JSON.stringify(['list', mood, lines, open, quit]);
++  const key = JSON.stringify(['list', file, lines, open, quit]);
+   ensureSlots(1);
+   showFirst(1);
+   const slot = slots[0];
+   if (slot.key === key) return;
+   slot.key = key;
+-  const file = `mood-${mood}.png`;
+-  if (slot.file !== file) slot.tray.setImage(moodImage(mood));
++  if (slot.file !== file) slot.tray.setImage(picture ? picture.img : moodImage(mood));
+   slot.file = file;
+ 
+   slot.tray.setToolTip(['Battery Hub', ...lines].join('\n'));
+@@ -366,6 +385,14 @@ function setShowType(on) {
+   if (mode === 'perDevice') render();
+ }
+ 
++// 'battery' or 'number': every icon is repainted in the new style (the same icons, so pins stay).
++function setStyle(next) {
++  const s = next === 'number' ? 'number' : 'battery';
++  if (s === style) return;
++  style = s;
++  render();
++}
++
+ // The other mode uses the same icons (shown, hidden, repainted), so a pin stays.
+ function setMode(newMode) {
+   const m = newMode === 'list' ? 'list' : 'perDevice';
+@@ -400,4 +427,4 @@ function hideAll() {
+ // Every device, in the cards' order (the flyout lists them all, connected or not).
+ const list = () => ordered().map(([, info]) => info);
+ 
+-module.exports = { setHandlers, setMode, setShowType, setSortMode, setOrders, setDeviceIcon, updateDevice, removeDevice, sync, start, hideAll, list, watchTaskbarTheme, parseLightTaskbar, imageFile, guidFor };
++module.exports = { setHandlers, setMode, setStyle, setShowType, setSortMode, setOrders, setDeviceIcon, updateDevice, removeDevice, sync, start, hideAll, list, watchTaskbarTheme, parseLightTaskbar, imageFile, guidFor };
+diff --git a/src/renderer/i18n-strings.js b/src/renderer/i18n-strings.js
+index c344307..83a7b1f 100644
+--- a/src/renderer/i18n-strings.js
++++ b/src/renderer/i18n-strings.js
+@@ -90,6 +90,10 @@ const BH_STRINGS = {
+     "Per device: the icon you chose for it in the app, with its battery level under it.": "Для каждого устройства: значок, выбранный для него в приложении, с уровнем заряда под ним.",
+     "Per device": "Отдельно",
+     "Single list": "Списком",
++    "Tray icon style": "Вид значков в трее",
++    "A battery picture, or the level as large numbers that fill the icon.": "Значок батареи или уровень заряда крупными цифрами на весь значок.",
++    "Battery": "Батарея",
++    "Number": "Число",
+     "Close to tray": "Сворачивать в трей при закрытии",
+     "Keep running in the tray when the window closes.": "Продолжать работу в трее после закрытия окна.",
+     "Startup and monitoring": "Запуск и мониторинг",
+@@ -338,6 +342,10 @@ const BH_STRINGS = {
+     'Per device: the icon you chose for it in the app, with its battery level under it.': 'Por dispositivo: el icono que le elegiste en la app, con su nivel de batería debajo.',
+     'Per device': 'Por dispositivo',
+     'Single list': 'Una lista',
++    'Tray icon style': 'Estilo de los iconos de la bandeja',
++    'A battery picture, or the level as large numbers that fill the icon.': 'Una batería, o el nivel en números grandes que llenan el icono.',
++    'Battery': 'Batería',
++    'Number': 'Número',
+     'Close to tray': 'Cerrar a la bandeja',
+     'Keep running in the tray when the window closes.': 'Sigue en la bandeja al cerrar la ventana.',
+     'Startup and monitoring': 'Inicio y vigilancia',
+@@ -517,6 +525,10 @@ const BH_STRINGS = {
+     'Per device: the icon you chose for it in the app, with its battery level under it.': '每个设备：显示您在应用中为它选择的图标，下方是电量。',
+     'Per device': '每个设备',
+     'Single list': '单个列表',
++    'Tray icon style': '托盘图标样式',
++    'A battery picture, or the level as large numbers that fill the icon.': '电池图标，或用填满图标的大号数字显示电量。',
++    'Battery': '电池',
++    'Number': '数字',
+     'Close to tray': '关闭到托盘',
+     'Keep running in the tray when the window closes.': '关闭窗口后继续在托盘运行。',
+     'Startup and monitoring': '启动与监测',
+@@ -696,6 +708,10 @@ const BH_STRINGS = {
+     'Per device: the icon you chose for it in the app, with its battery level under it.': 'לכל מכשיר: הסמל שבחרת לו באפליקציה, עם רמת הסוללה מתחתיו.',
+     'Per device': 'לכל מכשיר',
+     'Single list': 'רשימה אחת',
++    'Tray icon style': 'סגנון הסמלים במגש',
++    'A battery picture, or the level as large numbers that fill the icon.': 'תמונת סוללה, או רמת הסוללה במספרים גדולים שממלאים את הסמל.',
++    'Battery': 'סוללה',
++    'Number': 'מספר',
+     'Close to tray': 'סגירה למגש',
+     'Keep running in the tray when the window closes.': 'להמשיך לפעול במגש כשהחלון נסגר.',
+     'Startup and monitoring': 'הפעלה ומעקב',
+@@ -883,6 +899,10 @@ const BH_STRINGS = {
+     'Per device: the icon you chose for it in the app, with its battery level under it.': 'Por dispositivo: o ícone que você escolheu para ele no app, com o nível da bateria embaixo.',
+     'Per device': 'Por dispositivo',
+     'Single list': 'Uma lista',
++    'Tray icon style': 'Estilo dos ícones da bandeja',
++    'A battery picture, or the level as large numbers that fill the icon.': 'Uma bateria, ou o nível em números grandes que preenchem o ícone.',
++    'Battery': 'Bateria',
++    'Number': 'Número',
+     'Close to tray': 'Fechar para a bandeja',
+     'Keep running in the tray when the window closes.': 'Continua na bandeja quando a janela é fechada.',
+     'Startup and monitoring': 'Inicialização e monitoramento',
+diff --git a/src/renderer/index.html b/src/renderer/index.html
+index 440c019..fb1f310 100644
+--- a/src/renderer/index.html
++++ b/src/renderer/index.html
+@@ -232,6 +232,16 @@
+                 <button data-value="list">Single list</button>
+               </div>
+             </div>
++            <div class="settings-row" data-depends="trayEnabled">
++              <div class="settings-label">
++                <span class="settings-title">Tray icon style</span>
++                <span class="settings-hint">A battery picture, or the level as large numbers that fill the icon.</span>
++              </div>
++              <div class="segmented" data-setting="trayStyle">
++                <button data-value="battery">Battery</button>
++                <button data-value="number">Number</button>
++              </div>
++            </div>
+             <div class="settings-row" data-depends="trayEnabled">
+               <div class="settings-label">
+                 <span class="settings-title">Show device type</span>
+diff --git a/src/renderer/mock.js b/src/renderer/mock.js
+index c8c03bd..b83feda 100644
+--- a/src/renderer/mock.js
++++ b/src/renderer/mock.js
+@@ -57,7 +57,7 @@ if (!window.batteryHub) {
+   let mockSettings = {
+     pollIntervalSec: 60, theme: 'system', density: 'detailed', sortMode: 'urgent',
+     notifyEnabled: true, notifyThreshold: 20, notifyCharged: false,
+-    trayEnabled: true, trayMode: 'perDevice', closeToTray: true, launchAtLogin: false, startMinimized: false,
++    trayEnabled: true, trayMode: 'perDevice', trayStyle: 'battery', closeToTray: true, launchAtLogin: false, startMinimized: false,
+   };
+ 
+   window.batteryHub = {
+diff --git a/test/tray-numbers.test.js b/test/tray-numbers.test.js
+new file mode 100644
+index 0000000..c32da48
+--- /dev/null
++++ b/test/tray-numbers.test.js
+@@ -0,0 +1,114 @@
++// Issue #567: the "Number" tray style shows the level as digits that fill the icon.
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const path = require('node:path');
++const Module = require('node:module');
++const { numberRects, numberColor, renderNumber, SCALES, METRICS } = require('../scripts/tray-numbers');
++const { focusFor } = require('../src/main/mood');
++
++const ASSETS = path.join(__dirname, '..', 'assets');
++
++const paths = []; // tray pictures loaded, by file path
++const images = []; // setImage calls, by the file of the picture
++class FakeTray {
++  on() {}
++  setImage(img) { images.push(img.file); }
++  setToolTip() {}
++  setContextMenu() {}
++  getBounds() { return {}; }
++  destroy() {}
++}
++const load = Module._load;
++Module._load = function (request, ...rest) {
++  if (request === 'electron') return { Tray: FakeTray, Menu: { buildFromTemplate: (t) => t }, nativeImage: { createFromPath: (p) => { paths.push(p); return { file: p }; } } };
++  if (request === './lang') return { tr: (text) => text };
++  return load.call(this, request, ...rest);
++};
++const tray = require('../src/main/tray');
++Module._load = load;
++
++test('every level has its digits, charging too, at each scaling, for both taskbars', () => {
++  for (const dir of ['tray', 'tray-light']) {
++    for (let level = 0; level <= 100; level++) {
++      for (const charging of ['', '-charging']) {
++        for (const [, suffix] of SCALES) {
++          const f = path.join(ASSETS, dir, 'num', `${level}${charging}${suffix}.png`);
++          assert.ok(fs.existsSync(f), f);
++        }
++      }
++    }
++  }
++});
++
++test('the pictures are what scripts/tray-numbers.js draws now', () => {
++  for (const level of [0, 7, 20, 45, 71, 100]) {
++    for (const [size, suffix] of SCALES) {
++      const file = path.join(ASSETS, 'tray', 'num', `${level}-charging${suffix}.png`);
++      assert.ok(fs.readFileSync(file).equals(renderNumber(level, size, numberColor(level, true, 'dark'))), file);
++      const light = path.join(ASSETS, 'tray-light', 'num', `${level}${suffix}.png`);
++      assert.ok(fs.readFileSync(light).equals(renderNumber(level, size, numberColor(level, false, 'light'))), light);
++    }
++  }
++});
++
++test('the digits fit the picture and sit on whole pixels, "100" included', () => {
++  for (const size of Object.keys(METRICS).map(Number)) {
++    for (let level = 0; level <= 100; level++) {
++      const rects = numberRects(level, size);
++      assert.ok(rects.length > 0);
++      for (const [x, y, w, h] of rects) {
++        for (const v of [x, y, w, h]) assert.ok(Number.isInteger(v), `${level} at ${size}px: ${v}`);
++        assert.ok(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= size && y + h <= size, `${level} at ${size}px: ${[x, y, w, h]}`);
++      }
++    }
++  }
++});
++
++test('the colour follows the level, and charging is green', () => {
++  assert.equal(numberColor(80, false, 'dark'), '#ffffff');
++  assert.equal(numberColor(80, false, 'light'), '#202020');
++  assert.equal(numberColor(45, false, 'dark'), '#ff9f0a');
++  assert.equal(numberColor(20, false, 'dark'), '#ff453a');
++  assert.equal(numberColor(20, true, 'dark'), '#30d158');
++});
++
++test('the number style picks the level\'s picture, and the battery stands in with no level', () => {
++  assert.equal(tray.imageFile(55, false, false, null, 'number'), 'num/55.png');
++  assert.equal(tray.imageFile(54.6, true, false, 'mouse', 'number'), 'num/55-charging.png', 'rounded; no device type');
++  assert.equal(tray.imageFile(130, false, false, null, 'number'), 'num/100.png');
++  assert.equal(tray.imageFile(null, true, false, null, 'number'), 'tray-offline.png');
++  assert.equal(tray.imageFile(40, false, true, null, 'number'), 'tray-offline.png');
++  assert.equal(tray.imageFile(55, false, false, 'mouse'), 'tray-mouse-55.png', 'the battery style is unchanged');
++});
++
++test('the single icon shows the level of the battery that most needs attention', () => {
++  const kb = { name: 'Keyboard', capacity: 70, charging: false };
++  const mouse = { name: 'Mouse', capacity: 15, charging: true };
++  const pad = { name: 'Pad', capacity: 40, charging: false };
++  const off = { name: 'Headset', capacity: 5, charging: false, offline: true };
++  assert.equal(focusFor([kb, mouse, pad, off]), pad, 'the lowest draining one, not one charging or off');
++  assert.equal(focusFor([mouse, { ...kb, charging: true }]), mouse, 'all charging: the lowest of them');
++  assert.equal(focusFor([off, { name: 'New', capacity: null }]), null);
++});
++
++test('per-device and list icons switch to digits and back', () => {
++  tray.start();
++  tray.setShowType(true);
++  tray.setMode('perDevice');
++  tray.updateDevice('m', { name: 'Mouse', capacity: 64, charging: false, offline: false, product: 'G502 X', driverId: 'hidpp', deviceType: 'mouse' });
++  assert.match(images.at(-1), /tray-mouse-65\.png$/);
++
++  tray.setStyle('number');
++  assert.match(images.at(-1), /[\\/]num[\\/]64\.png$/, 'the exact level, not the 5% step');
++  tray.updateDevice('m', { name: 'Mouse', capacity: 63, charging: false, offline: false, product: 'G502 X', driverId: 'hidpp', deviceType: 'mouse' });
++  assert.match(images.at(-1), /[\\/]num[\\/]63\.png$/);
++
++  tray.updateDevice('k', { name: 'Keyboard', capacity: 30, charging: false, offline: false });
++  tray.setMode('list');
++  assert.match(images.at(-1), /[\\/]num[\\/]30\.png$/, 'the list icon shows the lowest level');
++
++  tray.setStyle('battery');
++  assert.match(images.at(-1), /mood-full\.png$/, 'the battery style keeps the face in list mode');
++  tray.hideAll();
++});
+-- 
+2.43.0
+
